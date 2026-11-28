@@ -291,6 +291,24 @@ public half is served at https://omarchy-zfs.com/repo/omarchy-zfs.gpg and
 embedded in `bin/omarchy-bootstrap-zfs` so offline ISO installs can trust the
 repo without a network.
 
+GitHub release packages also carry a second signature, `<package>.sshsig`. It
+is [ML-DSA-44](https://csrc.nist.gov/pubs/fips/204/final) paired with Ed25519,
+made with OpenSSH on my machine once the GPG signature checks out:
+
+```sh
+pq-sign release peteonrails/omarchy-zfs vX.Y.Z --pattern '*.pkg.tar.xz' --upload
+```
+
+`pq-sign` wraps `ssh-keygen -Y sign` and `gh release upload`.
+
+pacman doesn't read it. It is for checking a download by hand, with OpenSSH
+10.6 or newer and the `allowed_signers` file in this repo:
+
+```sh
+ssh-keygen -Y verify -f allowed_signers -I pete@peteonrails.com -n file \
+  -s omarchy-zfs-X.Y.Z-1-any.pkg.tar.xz.sshsig < omarchy-zfs-X.Y.Z-1-any.pkg.tar.xz
+```
+
 ## Status
 
 Phase 1 (package). See `PLAN-quattro-zfs.md` for the full migration/distribution
