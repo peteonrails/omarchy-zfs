@@ -14,12 +14,8 @@ on:
 
 jobs:
   build:
-    # The ISO build needs privileged Docker, ~15 GB free disk and a Linux
-    # host with network access to AUR + keyservers. GitHub-hosted runners
-    # do not provide privileged Docker reliably, so this workflow expects a
-    # self-hosted runner labelled "iso-builder".
-    runs-on: [self-hosted, linux, iso-builder]
-    timeout-minutes: 180
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,15 +23,17 @@ jobs:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
 
-      - name: Verify Docker is privileged
-        run: |
-          docker info >/dev/null
-          docker run --rm --privileged alpine:latest true
-
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -a -f || true
           df -h
+
+      - name: Verify Docker
+        run: |
+          docker version
+          docker run --rm --privileged alpine:latest true
 
       - name: Build ISO
         run: |
