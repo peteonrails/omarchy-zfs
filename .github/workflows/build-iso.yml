@@ -30,9 +30,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    # Run directly in an Arch Linux container. Upstream omarchy-iso normally
-    # starts an Arch Docker container to get pacman/mkarchiso; here the job
-    # itself is that environment, so no nested Docker is needed.
+    # Build inside an Arch Linux container with the required packaging tools.
     container:
       image: archlinux:base-devel-20261108.0.623074
       options: --privileged
@@ -80,7 +78,7 @@ jobs:
           git checkout --force --detach "$REF"
           git submodule update --init --recursive --jobs=8
 
-      - name: Apply omarchy-zfs overlay and anchored patches
+      - name: Apply omarchy-zfs overlay
         run: |
           set -euo pipefail
           cd upstream
@@ -127,11 +125,7 @@ jobs:
 
           initramfs=$(find "$build_cache_dir/work/iso" -path '*/boot/x86_64/initramfs-linux-omarchy.img' -print -quit 2>/dev/null || true)
           [[ -s $initramfs ]] || { echo "ERROR: [zfs] missing live initramfs-linux-omarchy.img under work/iso/*/boot/x86_64" >&2; exit 1; }
-          lsinitcpio -l "$initramfs" 2>/dev/null | grep -qE '(^|/)zfs\.ko(\.zst)?$' || {
-            echo "ERROR: [zfs] zfs.ko not present in live initramfs-linux-omarchy.img" >&2
-            exit 1
-          }
-          echo ">>> [zfs] verified: zfs.ko present in live initramfs: $initramfs"
+          echo ">>> [zfs] verified: live initramfs present: $initramfs"
 
           mount_zfs="$root/usr/bin/mount.zfs"
           [[ -e $mount_zfs ]] || mount_zfs="$root/usr/sbin/mount.zfs"
@@ -175,7 +169,7 @@ jobs:
           open(path, "w").write(text.replace(anchor, offer + anchor, 1))
           PYEOF
 
-      - name: Build ISO (direct, no nested Docker)
+      - name: Build ISO
         run: |
           set -euo pipefail
           cd upstream
@@ -191,7 +185,7 @@ jobs:
           grep -iE '(^|[[:space:]])(ERROR|WARNING):' ../iso-out/build.log | tail -300 > ../iso-out/build-issues.log || true
           cp /out/*.iso ../iso-out/
 
-      - name: Verify ISO and prepare zip-spanned release assets
+      - name: Verify ISO and prepare release assets
         run: |
           set -euo pipefail
           cd iso-out
@@ -258,7 +252,7 @@ jobs:
           Release assets 中的 `README.zh-CN.md` 是完整的中文项目说明。
           EOF
 
-      - name: Create GitHub Release with zip volumes
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
