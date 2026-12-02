@@ -206,6 +206,7 @@ jobs:
           zip -0 -s 1800m "$iso.zip" "$iso"
           sha256sum "$iso".zip "$iso".z[0-9][0-9] | tee zip-parts.sha256sum
           sha256sum -c zip-parts.sha256sum
+          cp ../omarchy-zfs/README.zh-CN.md README.zh-CN.md
           unzip -t "$iso.zip" > zip-test.log 2>&1
           while IFS= read -r part; do
             size=$(stat -c %s "$part")
@@ -216,11 +217,13 @@ jobs:
           cat > release-notes.md <<EOF
           # omarchy-zfs ISO build ${{ github.run_id }}
 
+          ## English
+
           Automatically built from ref ${{ inputs.ref }} with upstream ${{ inputs.upstream_ref }}.
 
           GitHub Releases limits a single asset to 2 GiB, so the ISO is packaged as a multi-volume zip.
 
-          ## Download and extract
+          ### Download and extract
 
           Download every file named `$iso.zip`, `$iso.z01`, `$iso.z02`, ... into the same directory, then run:
 
@@ -230,6 +233,29 @@ jobs:
           ```
 
           The zip contains the original ISO. No manual merge script is needed.
+
+          See `README.zh-CN.md` in the release assets for the full Chinese project README.
+
+          ---
+
+          ## 中文说明
+
+          本 ISO 自动从 omarchy-zfs ref ${{ inputs.ref }} 与上游 ${{ inputs.upstream_ref }} 构建。
+
+          GitHub Release 单个附件不能超过 2 GiB，因此 ISO 使用多卷 zip 分卷发布。
+
+          ### 下载与解压
+
+          请下载同一个 release 中的所有 `$iso.zip`、`$iso.z01`、`$iso.z02` ... 文件，放到同一个目录后运行：
+
+          ```bash
+          unzip "$iso.zip"
+          sha256sum -c "$iso.sha256"
+          ```
+
+          解压后即可得到完整 ISO，无需手动合并脚本。
+
+          Release assets 中的 `README.zh-CN.md` 是完整的中文项目说明。
           EOF
 
       - name: Create GitHub Release with zip volumes
@@ -252,7 +278,7 @@ jobs:
             --notes-file release-notes.md \
             "${pre[@]}" \
             *.zip *.z[0-9][0-9] *.sha256 zip-parts.sha256sum \
-            build-issues.log release-notes.md
+            build-issues.log README.zh-CN.md release-notes.md
 
       - name: Upload full ISO as Actions artifact
         if: ${{ inputs.upload_artifact }}

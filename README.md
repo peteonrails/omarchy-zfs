@@ -1,5 +1,7 @@
 # omarchy-zfs
 
+[中文说明](README.zh-CN.md)
+
 Root-on-ZFS + [ZFSBootMenu](https://zfsbootmenu.org/) support layer for
 [Omarchy](https://omarchy.org) (Quattro), packaged the Arch-native way.
 
