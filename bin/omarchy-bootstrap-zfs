@@ -1260,11 +1260,12 @@ stage_finalize() {
     ls "$MNT"/boot/efi/EFI/zbm/*.EFI &>/dev/null || { warn "no ZBM image on the ESP"; ok=0; }
 
     # Single-prompt unlock depends on the pool key being inside the in-pool
-    # image. Not fatal (the boot still works, you just get a second prompt),
-    # but say so plainly rather than letting the user discover it at boot.
-    # Every staged image, not initramfs-linux.img by name: a linux-omarchy
-    # install has no such file, and the check reported a missing key that was
-    # there (first 4.5 VM run).
+    # image. A keyless image still boots, but it needs a second passphrase at
+    # boot — and the second prompt is easy to miss behind Plymouth. That is a
+    # broken first-boot experience, so fail here rather than let the installer
+    # finish and leave the user to discover it. Every staged image is checked,
+    # not initramfs-linux.img by name: a linux-omarchy install has no such
+    # file (first 4.5 VM run).
     if [[ $(zfs get -H -o value keylocation "$POOL_NAME" 2>/dev/null) == file://* ]]; then
       local img keyless=()
       for img in "$MNT"/boot/initramfs-*.img; do
@@ -1273,7 +1274,8 @@ stage_finalize() {
           grep -q "${KEYFILE_FINAL#/}" || keyless+=("${img##*/}")
       done
       if (( ${#keyless[@]} )); then
-        warn "pool key is NOT embedded in ${keyless[*]} — expect a second passphrase prompt at boot"
+        warn "pool key is NOT embedded in ${keyless[*]} — refusing to finish: this would need a second passphrase at boot"
+        ok=0
       else
         say "Verified: pool key embedded in every in-pool initramfs (single passphrase prompt)"
       fi
