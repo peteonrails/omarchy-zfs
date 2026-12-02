@@ -109,8 +109,7 @@ patch = r'''
           ln -sfn "$(basename "$(readlink -f "$_src")")" "${pkgdir}/usr/lib/$_soname"
     done
 '''
-marker = '
-package() {'
+marker = "\npackage() {"
 idx = s.find(marker)
 if idx < 0:
     raise SystemExit('package() not found in zfs-utils PKGBUILD')
