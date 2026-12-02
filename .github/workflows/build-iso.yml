@@ -4,54 +4,142 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Git ref to build (tag or branch)'
+        description: 'Git ref of omarchy-zfs to build (tag or branch)'
         required: false
         default: 'main'
-      upload:
-        description: 'Upload ISO as artifact'
-        type: boolean
-        default: true
+      upstream_ref:
+        description: 'Upstream omarchy-iso ref (blank = use iso/UPSTREAM_REF from omarchy-zfs)'
+        required: false
+        default: ''
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Run directly in an Arch Linux container. Upstream omarchy-iso normally
+    # starts an Arch Docker container to get pacman/mkarchiso; here the job
+    # itself is that environment, so no nested Docker is needed.
+    container:
+      image: archlinux:base-devel-20261108.0.623074
+      options: --privileged
     timeout-minutes: 360
     steps:
-      - name: Checkout
+      - name: Prepare Arch build environment
+        run: |
+          pacman-key --init
+          pacman -Syu --noconfirm --needed \
+            archiso git sudo base-devel jq grub imagemagick neovim nodejs npm \
+            tree-sitter-cli btrfs-progs dosfstools e2fsprogs erofs-utils \
+            libarchive libisoburn python
+
+      - name: Checkout omarchy-zfs
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
+          path: omarchy-zfs
 
-      - name: Free disk space
+      - name: Clone upstream omarchy-iso
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
-          sudo docker image prune -a -f || true
-          df -h
+          REF="${{ inputs.upstream_ref }}"
+          [[ -n "$REF" ]] || REF=$(cat omarchy-zfs/iso/UPSTREAM_REF)
+          git clone https://github.com/omacom-io/omarchy-iso.git upstream
+          cd upstream
+          git checkout --force --detach "$REF"
+          git submodule update --init --recursive --jobs=8
 
-      - name: Verify Docker
+      - name: Apply omarchy-zfs overlay and anchored patches
         run: |
-          docker version
-          docker run --rm --privileged alpine:latest true
+          set -euo pipefail
+          cd upstream
 
-      - name: Build ISO
+          # Overlay files
+          cp -r ../omarchy-zfs/iso/overlay/. .
+
+          # Bootstrap script + source tree for package build
+          install -Dm755 ../omarchy-zfs/bin/omarchy-bootstrap-zfs \
+            configs/airootfs/usr/local/bin/omarchy-bootstrap-zfs
+          mkdir -p builder/omarchy-zfs-src
+          (cd ../omarchy-zfs && tar --exclude=.git --exclude=iso --exclude='*.pkg.tar.*' \
+            --exclude=pkg --exclude=src -cf - .) | tar -xf - -C builder/omarchy-zfs-src
+
+          # profiledef.sh permissions
+          cat >> configs/profiledef.sh <<'EOF'
+
+          # omarchy-zfs additions
+          file_permissions+=(
+            ["/usr/local/bin/omarchy-zfs-install"]="0:0:755"
+            ["/usr/local/bin/omarchy-bootstrap-zfs"]="0:0:755"
+          )
+          EOF
+
+          # Inject ZFS package build before mkarchiso (with anchor validation)
+          anchor='# Build the ISO.'
+          count=$(grep -c '^# Build the ISO\.' builder/build-iso.sh || true)
+          [[ "$count" == "1" ]] || { echo "ERROR: anchor count=$count"; exit 1; }
+          sed -i '/^# Build the ISO\./i bash /builder/build-zfs-packages.sh "$build_cache_dir"\n' \
+            builder/build-iso.sh
+
+          # Verify zfs.ko after mkarchiso
+          anchor3='"$mkarchiso_command" -v -w "$build_cache_dir/work/" -o /out/ "$build_cache_dir/"'
+          grep -qF "$anchor3" builder/build-iso.sh || { echo "ERROR: mkarchiso anchor missing"; exit 1; }
+          cat >> builder/build-iso.sh <<'EOF'
+
+          # [zfs] fail the build if the live env has no zfs kernel module
+          if ! ls "$build_cache_dir"/work/x86_64/airootfs/usr/lib/modules/*-omarchy/updates/dkms/zfs.ko* >/dev/null 2>&1; then
+            echo "ERROR: [zfs] no zfs.ko for linux-omarchy in live airootfs" >&2
+            exit 1
+          fi
+          echo ">>> [zfs] verified: zfs kernel module present"
+          EOF
+
+          # Boot offer patch
+          boot_script=configs/airootfs/root/.automated_script.sh
+          anchor2='if /usr/local/bin/omarchy-cidata-load; then'
+          grep -qF "$anchor2" "$boot_script" || { echo "ERROR: boot anchor missing"; exit 1; }
+          python3 - <<'PYEOF'
+          path = "configs/airootfs/root/.automated_script.sh"
+          text = open(path).read()
+          anchor = "if /usr/local/bin/omarchy-cidata-load; then"
+          offer = """# omarchy-zfs: offer root-on-ZFS install path
+          if lsblk -no LABEL 2>/dev/null | grep -qx cidata; then
+            :
+          elif ! modinfo zfs >/dev/null 2>&1; then
+            :
+          elif gum confirm --default=false "Install with root-on-ZFS + ZFSBootMenu (experimental)?"; then
+            exec /usr/local/bin/omarchy-zfs-install
+          fi
+
+          """
+          assert anchor in text
+          open(path, "w").write(text.replace(anchor, offer + anchor, 1))
+          PYEOF
+
+      - name: Build ISO (direct, no nested Docker)
         run: |
-          mkdir -p iso/out
-          iso/build.sh
+          set -euo pipefail
+          cd upstream
+          # The upstream builder expects these absolute paths.
+          ln -sfn "$PWD/builder" /builder
+          ln -sfn "$PWD/configs" /configs
+          ln -sfn "$PWD/archiso" /archiso
+          mkdir -p /out
+          export OMARCHY_ARCH=x86_64 OMARCHY_MIRROR=stable OMARCHY_ISO_REF=quattro
+          export OMARCHY_KERNEL=linux-omarchy
+          bash /builder/build-iso.sh
+          mkdir -p ../iso-out
+          cp /out/*.iso ../iso-out/
 
       - name: Verify ISO
         run: |
-          iso=$(ls -t iso/out/omarchy-zfs-*.iso | head -n1)
+          iso=$(ls -t iso-out/*.iso | head -n1)
           test -s "$iso"
           sha256sum "$iso" | tee "$iso.sha256"
 
       - name: Upload ISO
-        if: ${{ inputs.upload }}
         uses: actions/upload-artifact@v4
         with:
           name: omarchy-zfs-iso
           path: |
-            iso/out/omarchy-zfs-*.iso
-            iso/out/omarchy-zfs-*.iso.sha256
+            iso-out/*.iso
+            iso-out/*.iso.sha256
           retention-days: 30
