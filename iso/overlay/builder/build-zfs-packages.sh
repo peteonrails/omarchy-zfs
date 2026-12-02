@@ -224,46 +224,10 @@ for conf in "$build_cache_dir/airootfs/etc/pacman.conf" "$build_cache_dir/pacman
   fi
 done
 
-# Upstream may carry presets for kernels this channel does not install.
-# mkinitcpio -P inside mkarchiso then fails with:
+# Upstream may carry the stock linux preset, but this channel does not ship
+# /boot/vmlinuz-linux. It fails pacstrap with:
 #   Invalid option -k -- '/boot/vmlinuz-linux' must be readable
-# Drop stale presets from customize_airootfs.sh, which runs after packages
-# (and therefore kernel files) are installed into the live root.
-echo ">>> [zfs] scheduling stale mkinitcpio preset cleanup"
-customize="$build_cache_dir/airootfs/root/customize_airootfs.sh"
-[[ -f $customize ]] || { echo "ERROR: customize_airootfs.sh not found" >&2; exit 1; }
-python3 - "$customize" <<'PYEOF'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-s = p.read_text()
-hook = r"""
-# [omarchy-zfs] Remove stale initramfs presets before mkinitcpio -P.
-for preset in /etc/mkinitcpio.d/*.preset; do
-  [[ -e "$preset" ]] || continue
-  name=$(basename "$preset" .preset)
-  kver=""
-  while IFS= read -r line; do
-    kver=$(sed -nE "s/.*-k[[:space:]]+([^[:space:]]+).*/\1/p" <<<"$line")
-    [[ -n "$kver" ]] && break
-  done < "$preset"
-  [[ -n "$kver" ]] || continue
-  case "$kver" in
-    /*) kernel="$kver" ;;
-    *) kernel="/boot/vmlinuz-$kver" ;;
-  esac
-  if [[ ! -e "$kernel" ]]; then
-    echo ">>> [zfs] removing stale preset $name (missing $kernel)"
-    rm -f "$preset"
-  fi
-done
-"""
-lines = s.splitlines()
-if lines and lines[0].startswith("#!"):
-    out = [lines[0], hook.rstrip(), "\n"] + lines[1:]
-else:
-    out = [hook.rstrip(), "\n"] + lines
-p.write_text("\n".join(out))
-PYEOF
+rm -f "$build_cache_dir/airootfs/etc/mkinitcpio.d/linux.preset"
 
 echo ">>> [zfs] baking in the ZFSBootMenu EFI image"
 zbm_dir="$build_cache_dir/airootfs/usr/share/omarchy-zfs/zbm"

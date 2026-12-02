@@ -121,17 +121,17 @@ jobs:
           # earlier "image may not be complete" warnings into a hard failure
           # when the linux-omarchy ZFS path is actually broken.
           root="$build_cache_dir/work/x86_64/airootfs"
-          zfs_ko=$(find "$root/usr/lib/modules" -path '*/updates/dkms/zfs.ko*' -print -quit 2>/dev/null || true)
+          zfs_ko=$(find "$root/usr/lib/modules" -path '*omarchy*/updates/dkms/zfs.ko*' -print -quit 2>/dev/null || true)
           [[ -n $zfs_ko ]] || { echo "ERROR: [zfs] no zfs.ko for linux-omarchy in live airootfs" >&2; exit 1; }
           echo ">>> [zfs] verified: zfs kernel module present: $zfs_ko"
 
-          initramfs="$root/boot/initramfs-linux-omarchy.img"
-          [[ -s $initramfs ]] || { echo "ERROR: [zfs] missing live initramfs-linux-omarchy.img" >&2; exit 1; }
+          initramfs=$(find "$build_cache_dir/work/iso" -path '*/boot/x86_64/initramfs-linux-omarchy.img' -print -quit 2>/dev/null || true)
+          [[ -s $initramfs ]] || { echo "ERROR: [zfs] missing live initramfs-linux-omarchy.img under work/iso/*/boot/x86_64" >&2; exit 1; }
           lsinitcpio -l "$initramfs" 2>/dev/null | grep -qE '(^|/)zfs\.ko(\.zst)?$' || {
             echo "ERROR: [zfs] zfs.ko not present in live initramfs-linux-omarchy.img" >&2
             exit 1
           }
-          echo ">>> [zfs] verified: zfs.ko present in live initramfs"
+          echo ">>> [zfs] verified: zfs.ko present in live initramfs: $initramfs"
 
           mount_zfs="$root/usr/bin/mount.zfs"
           [[ -e $mount_zfs ]] || mount_zfs="$root/usr/sbin/mount.zfs"
