@@ -38,7 +38,7 @@ echo ">>> [zfs] adding ZFS to the live environment package list"
 # archzfs is no help: its zfs-dkms is still 2.3.3, which builds for no 7.x
 # kernel. The module builds during mkarchiso's airootfs install; headers must
 # be present for the dkms hook, and build.sh hard-verifies zfs.ko afterwards.
-for pkg in zfs-dkms zfs-utils linux-omarchy-headers; do
+for pkg in zfs-dkms zfs-utils linux-omarchy-headers linux-t2-headers; do
   grep -qxF "$pkg" "$build_cache_dir/packages.x86_64" ||
     echo "$pkg" >> "$build_cache_dir/packages.x86_64"
 done
@@ -81,6 +81,46 @@ build_one omarchy-zfs /builder/omarchy-zfs-src
 
 for aur_pkg in perl-config-inifiles sanoid zfs-utils zfs-dkms perl-boolean zfsbootmenu; do
   su builder -c "git clone --depth=1 'https://aur.archlinux.org/$aur_pkg.git' '$build_work/$aur_pkg-aur'"
+  if [[ $aur_pkg == zfs-utils ]]; then
+    src="$build_work/zfs-utils-aur/PKGBUILD"
+    # zfs-utils is built against the builder's OpenSSL (libcrypto.so.4), but
+    # the target installs Omarchy's OpenSSL 3 (libcrypto.so.3). Ship the exact
+    # runtime libraries that mount.zfs was linked against inside the package.
+    # Without this, mkinitcpio reports:
+    #   binary dependency 'libcrypto.so.4' not found for 'mount.zfs'
+    python3 - "$src" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+patch = r'''
+
+    # [omarchy-zfs] Ship the OpenSSL runtime this binary was linked against.
+    # The AUR package depends on "openssl" by name, but the target channel may
+    # provide OpenSSL 3 while this build machine provides OpenSSL 4. Copy the
+    # exact SONAME files so mount.zfs works in the live ISO and installed root.
+    for _soname in libcrypto.so.4 libssl.so.4; do
+        _src=$(ldconfig -p | awk -v n="$_soname" '$1 == n { print $NF; exit }')
+        if [[ -z $_src ]]; then
+            [[ $_soname == libssl.so.4 ]] || { echo "ERROR: missing builder runtime lib $_soname" >&2; exit 1; }
+            continue
+        fi
+        install -Dm755 "$(readlink -f "$_src")" "${pkgdir}/usr/lib/$(basename "$(readlink -f "$_src")")"
+        [[ $(basename "$_src") == "$_soname" ]] ||
+          ln -sfn "$(basename "$(readlink -f "$_src")")" "${pkgdir}/usr/lib/$_soname"
+    done
+'''
+marker = '
+package() {'
+idx = s.find(marker)
+if idx < 0:
+    raise SystemExit('package() not found in zfs-utils PKGBUILD')
+brace = s.find('{', idx)
+if brace < 0:
+    raise SystemExit('package() opening brace not found')
+s = s[:brace+1] + patch + s[brace+1:]
+p.write_text(s)
+PYEOF
+  fi
   build_one "$aur_pkg" "$build_work/$aur_pkg-aur"
 done
 
@@ -107,7 +147,7 @@ echo ">>> [zfs] downloading target-side ZFS stack into the zfs mirror"
 # the target kernel plus omarchy-zfs/sanoid/zfsbootmenu runtime deps not
 # guaranteed to be in the stock offline mirror.
 zfs_target_packages=(
-  linux-omarchy linux-omarchy-headers dkms
+  linux-omarchy linux-omarchy-headers linux-t2 linux-t2-headers dkms
   perl-capture-tiny perl-list-moreutils perl-io-stringy libunwind
   efibootmgr dosfstools iwd
   # zfsbootmenu runtime deps not in the stock mirror closure (perl-boolean is
@@ -184,6 +224,47 @@ for conf in "$build_cache_dir/airootfs/etc/pacman.conf" "$build_cache_dir/pacman
     printf '\n%s' "$zfs_section" >> "$conf"
   fi
 done
+
+# Upstream may carry presets for kernels this channel does not install.
+# mkinitcpio -P inside mkarchiso then fails with:
+#   Invalid option -k -- '/boot/vmlinuz-linux' must be readable
+# Drop stale presets from customize_airootfs.sh, which runs after packages
+# (and therefore kernel files) are installed into the live root.
+echo ">>> [zfs] scheduling stale mkinitcpio preset cleanup"
+customize="$build_cache_dir/airootfs/root/customize_airootfs.sh"
+[[ -f $customize ]] || { echo "ERROR: customize_airootfs.sh not found" >&2; exit 1; }
+python3 - "$customize" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+hook = r"""
+# [omarchy-zfs] Remove stale initramfs presets before mkinitcpio -P.
+for preset in /etc/mkinitcpio.d/*.preset; do
+  [[ -e "$preset" ]] || continue
+  name=$(basename "$preset" .preset)
+  kver=""
+  while IFS= read -r line; do
+    kver=$(sed -nE "s/.*-k[[:space:]]+([^[:space:]]+).*/\1/p" <<<"$line")
+    [[ -n "$kver" ]] && break
+  done < "$preset"
+  [[ -n "$kver" ]] || continue
+  case "$kver" in
+    /*) kernel="$kver" ;;
+    *) kernel="/boot/vmlinuz-$kver" ;;
+  esac
+  if [[ ! -e "$kernel" ]]; then
+    echo ">>> [zfs] removing stale preset $name (missing $kernel)"
+    rm -f "$preset"
+  fi
+done
+"""
+lines = s.splitlines()
+if lines and lines[0].startswith("#!"):
+    out = [lines[0], hook.rstrip(), "\n"] + lines[1:]
+else:
+    out = [hook.rstrip(), "\n"] + lines
+p.write_text("\n".join(out))
+PYEOF
 
 echo ">>> [zfs] baking in the ZFSBootMenu EFI image"
 zbm_dir="$build_cache_dir/airootfs/usr/share/omarchy-zfs/zbm"
