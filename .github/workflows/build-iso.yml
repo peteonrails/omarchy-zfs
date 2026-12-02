@@ -11,6 +11,21 @@ on:
         description: 'Upstream omarchy-iso ref (blank = use iso/UPSTREAM_REF from omarchy-zfs)'
         required: false
         default: ''
+      release_tag:
+        description: 'Release tag (blank = iso-<run id>)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark release as prerelease'
+        type: boolean
+        default: true
+      upload_artifact:
+        description: 'Also upload the full ISO as an Actions artifact'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -29,7 +44,7 @@ jobs:
           pacman -Syu --noconfirm --needed \
             archiso git sudo base-devel jq grub imagemagick neovim nodejs npm \
             tree-sitter-cli btrfs-progs dosfstools e2fsprogs erofs-utils \
-            libarchive libisoburn python
+            libarchive libisoburn python github-cli
 
       - name: Checkout omarchy-zfs
         uses: actions/checkout@v4
@@ -129,13 +144,64 @@ jobs:
           mkdir -p ../iso-out
           cp /out/*.iso ../iso-out/
 
-      - name: Verify ISO
+      - name: Verify ISO and prepare release assets
         run: |
-          iso=$(ls -t iso-out/*.iso | head -n1)
+          set -euo pipefail
+          cd iso-out
+          iso=$(ls -t *.iso | head -n1)
           test -s "$iso"
           sha256sum "$iso" | tee "$iso.sha256"
 
-      - name: Upload ISO
+          # GitHub Releases limits a single asset to 2 GiB. Split into 1800 MiB parts.
+          rm -f "$iso".part*
+          split -b 1800m --numeric-suffixes=1 --suffix-length=2 "$iso" "$iso.part"
+          sha256sum "$iso".part* > parts.sha256sum
+
+          cat > merge.sh <<EOF
+          #!/bin/bash
+          set -euo pipefail
+          cat "$iso".part* > "$iso"
+          sha256sum -c "$iso".sha256
+          EOF
+          chmod +x merge.sh
+
+          cat > release-notes.md <<EOF
+          # omarchy-zfs ISO build ${{ github.run_id }}
+
+          Automatically built from ref ${{ inputs.ref }} with upstream ${{ inputs.upstream_ref }}.
+
+          GitHub Releases limits a single asset to 2 GiB, so the ISO is split into parts.
+
+          ## Download and merge
+
+          Download every .partXX file plus merge.sh, *.sha256 and parts.sha256sum into one directory, then run:
+
+          ```bash
+          ./merge.sh
+          ```
+
+          The script reassembles the ISO and verifies its SHA256.
+          EOF
+
+      - name: Create GitHub Release with ISO parts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd iso-out
+          TAG="${{ inputs.release_tag }}"
+          [[ -n "$TAG" ]] || TAG="iso-${{ github.run_id }}"
+          pre=()
+          [[ "${{ inputs.prerelease }}" == "true" ]] && pre+=(--prerelease)
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "omarchy-zfs ISO build ${{ github.run_id }}" \
+            --notes-file release-notes.md \
+            "${pre[@]}" \
+            *.part* *.sha256 parts.sha256sum merge.sh release-notes.md
+
+      - name: Upload full ISO as Actions artifact
+        if: ${{ inputs.upload_artifact }}
         uses: actions/upload-artifact@v4
         with:
           name: omarchy-zfs-iso
