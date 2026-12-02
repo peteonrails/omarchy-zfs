@@ -46,6 +46,24 @@ jobs:
             tree-sitter-cli btrfs-progs dosfstools e2fsprogs erofs-utils \
             libarchive libisoburn python github-cli zip unzip
 
+      - name: Preflight build environment
+        run: |
+          set -euo pipefail
+          echo "=== tool versions ==="
+          for c in git mkarchiso zip unzip gh jq readelf; do
+            command -v "$c" >/dev/null || { echo "ERROR: missing required command: $c" >&2; exit 1; }
+          done
+          git --version
+          mkarchiso --version | head -n1
+          zip -v | head -n3
+          gh --version | head -n1
+          avail_kb=$(df -Pk . | awk 'NR==2 {print $4}')
+          echo "available workspace: ${avail_kb} KiB"
+          (( avail_kb > 12 * 1024 * 1024 )) || {
+            echo "ERROR: need more than 12 GiB free workspace to build the ISO" >&2
+            exit 1
+          }
+
       - name: Checkout omarchy-zfs
         uses: actions/checkout@v4
         with:
@@ -99,12 +117,40 @@ jobs:
           grep -qF "$anchor3" builder/build-iso.sh || { echo "ERROR: mkarchiso anchor missing"; exit 1; }
           cat >> builder/build-iso.sh <<'EOF'
 
-          # [zfs] fail the build if the live env has no zfs kernel module
-          if ! ls "$build_cache_dir"/work/x86_64/airootfs/usr/lib/modules/*-omarchy/updates/dkms/zfs.ko* >/dev/null 2>&1; then
-            echo "ERROR: [zfs] no zfs.ko for linux-omarchy in live airootfs" >&2
+          # [zfs] Post-mkarchiso hard verification. These checks turn the
+          # earlier "image may not be complete" warnings into a hard failure
+          # when the linux-omarchy ZFS path is actually broken.
+          root="$build_cache_dir/work/x86_64/airootfs"
+          zfs_ko=$(find "$root/usr/lib/modules" -path '*/updates/dkms/zfs.ko*' -print -quit 2>/dev/null || true)
+          [[ -n $zfs_ko ]] || { echo "ERROR: [zfs] no zfs.ko for linux-omarchy in live airootfs" >&2; exit 1; }
+          echo ">>> [zfs] verified: zfs kernel module present: $zfs_ko"
+
+          initramfs="$root/boot/initramfs-linux-omarchy.img"
+          [[ -s $initramfs ]] || { echo "ERROR: [zfs] missing live initramfs-linux-omarchy.img" >&2; exit 1; }
+          lsinitcpio -l "$initramfs" 2>/dev/null | grep -qE '(^|/)zfs\.ko(\.zst)?$' || {
+            echo "ERROR: [zfs] zfs.ko not present in live initramfs-linux-omarchy.img" >&2
             exit 1
+          }
+          echo ">>> [zfs] verified: zfs.ko present in live initramfs"
+
+          mount_zfs="$root/usr/bin/mount.zfs"
+          [[ -e $mount_zfs ]] || mount_zfs="$root/usr/sbin/mount.zfs"
+          if [[ -e $mount_zfs ]]; then
+            if readelf -d "$mount_zfs" 2>/dev/null | grep -q 'NEEDED.*libcrypto\.so\.4'; then
+              libcrypto=$(find "$root/usr/lib" -maxdepth 1 -name 'libcrypto.so.4*' -print -quit 2>/dev/null || true)
+              [[ -n $libcrypto ]] || {
+                echo "ERROR: [zfs] mount.zfs needs libcrypto.so.4 but airootfs has no libcrypto.so.4" >&2
+                exit 1
+              }
+              echo ">>> [zfs] verified: mount.zfs libcrypto.so.4 dependency present: $libcrypto"
+            else
+              echo ">>> [zfs] verified: mount.zfs does not need libcrypto.so.4"
+            fi
+          else
+            echo "WARNING: [zfs] mount.zfs not found in airootfs; skipping dependency check" >&2
           fi
-          echo ">>> [zfs] verified: zfs kernel module present"
+
+          echo ">>> [zfs] verified: post-mkarchiso checks passed"
           EOF
 
           # Boot offer patch
@@ -140,8 +186,9 @@ jobs:
           mkdir -p /out
           export OMARCHY_ARCH=x86_64 OMARCHY_MIRROR=stable OMARCHY_ISO_REF=quattro
           export OMARCHY_KERNEL=linux-omarchy
-          bash /builder/build-iso.sh
           mkdir -p ../iso-out
+          bash /builder/build-iso.sh 2>&1 | tee ../iso-out/build.log
+          grep -iE '(^|[[:space:]])(ERROR|WARNING):' ../iso-out/build.log | tail -300 > ../iso-out/build-issues.log || true
           cp /out/*.iso ../iso-out/
 
       - name: Verify ISO and prepare zip-spanned release assets
@@ -158,6 +205,13 @@ jobs:
           rm -f "$iso".zip "$iso".z[0-9][0-9]
           zip -0 -s 1800m "$iso.zip" "$iso"
           sha256sum "$iso".zip "$iso".z[0-9][0-9] | tee zip-parts.sha256sum
+          sha256sum -c zip-parts.sha256sum
+          unzip -t "$iso.zip" > zip-test.log 2>&1
+          while IFS= read -r part; do
+            size=$(stat -c %s "$part")
+            echo "$part: $size bytes"
+            (( size < 2147483648 )) || { echo "ERROR: release asset too large: $part" >&2; exit 1; }
+          done < <(find . -maxdepth 1 \( -name '*.zip' -o -name '*.z[0-9][0-9]' \) -print | sort)
 
           cat > release-notes.md <<EOF
           # omarchy-zfs ISO build ${{ github.run_id }}
@@ -186,6 +240,10 @@ jobs:
           cd iso-out
           TAG="${{ inputs.release_tag }}"
           [[ -n "$TAG" ]] || TAG="iso-${{ github.run_id }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "ERROR: release tag already exists: $TAG" >&2
+            exit 1
+          fi
           pre=()
           [[ "${{ inputs.prerelease }}" == "true" ]] && pre+=(--prerelease)
           gh release create "$TAG" \
@@ -193,7 +251,8 @@ jobs:
             --title "omarchy-zfs ISO build ${{ github.run_id }}" \
             --notes-file release-notes.md \
             "${pre[@]}" \
-            *.zip *.z[0-9][0-9] *.sha256 zip-parts.sha256sum release-notes.md
+            *.zip *.z[0-9][0-9] *.sha256 zip-parts.sha256sum \
+            build-issues.log release-notes.md
 
       - name: Upload full ISO as Actions artifact
         if: ${{ inputs.upload_artifact }}
