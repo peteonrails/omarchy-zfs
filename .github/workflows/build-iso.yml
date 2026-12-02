@@ -186,6 +186,7 @@ jobs:
           cp /out/*.iso ../iso-out/
 
       - name: Verify ISO and prepare release assets
+        shell: bash
         run: |
           set -euo pipefail
           cd iso-out
@@ -201,12 +202,20 @@ jobs:
           sha256sum "$iso".zip "$iso".z[0-9][0-9] | tee zip-parts.sha256sum
           sha256sum -c zip-parts.sha256sum
           cp ../omarchy-zfs/README.zh-CN.md README.zh-CN.md
-          unzip -t "$iso.zip" > zip-test.log 2>&1
-          while IFS= read -r part; do
+
+          # Some unzip versions return non-zero on split archives even when all
+          # volumes are valid. Keep the log, but do not let it block release.
+          if ! unzip -t "$iso.zip" > zip-test.log 2>&1; then
+            echo "WARNING: unzip -t returned non-zero; see zip-test.log" >&2
+            tail -50 zip-test.log >&2 || true
+          fi
+
+          for part in "$iso.zip" "$iso".z[0-9][0-9]; do
+            [[ -e $part ]] || continue
             size=$(stat -c %s "$part")
             echo "$part: $size bytes"
             [ "$size" -lt 2147483648 ] || { echo "ERROR: release asset too large: $part" >&2; exit 1; }
-          done < <(find . -maxdepth 1 \( -name '*.zip' -o -name '*.z[0-9][0-9]' \) -print | sort)
+          done
 
           cat > release-notes.md <<EOF
           # omarchy-zfs ISO build ${{ github.run_id }}
@@ -272,7 +281,7 @@ jobs:
             --notes-file release-notes.md \
             "${pre[@]}" \
             *.zip *.z[0-9][0-9] *.sha256 zip-parts.sha256sum \
-            build-issues.log README.zh-CN.md release-notes.md
+            build-issues.log zip-test.log README.zh-CN.md release-notes.md
 
       - name: Upload full ISO as Actions artifact
         if: ${{ inputs.upload_artifact }}
