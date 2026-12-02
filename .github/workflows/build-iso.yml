@@ -44,7 +44,7 @@ jobs:
           pacman -Syu --noconfirm --needed \
             archiso git sudo base-devel jq grub imagemagick neovim nodejs npm \
             tree-sitter-cli btrfs-progs dosfstools e2fsprogs erofs-utils \
-            libarchive libisoburn python github-cli
+            libarchive libisoburn python github-cli zip unzip
 
       - name: Checkout omarchy-zfs
         uses: actions/checkout@v4
@@ -144,7 +144,7 @@ jobs:
           mkdir -p ../iso-out
           cp /out/*.iso ../iso-out/
 
-      - name: Verify ISO and prepare release assets
+      - name: Verify ISO and prepare zip-spanned release assets
         run: |
           set -euo pipefail
           cd iso-out
@@ -152,38 +152,33 @@ jobs:
           test -s "$iso"
           sha256sum "$iso" | tee "$iso.sha256"
 
-          # GitHub Releases limits a single asset to 2 GiB. Split into 1800 MiB parts.
-          rm -f "$iso".part*
-          split -b 1800m --numeric-suffixes=1 --suffix-length=2 "$iso" "$iso.part"
-          sha256sum "$iso".part* > parts.sha256sum
-
-          cat > merge.sh <<EOF
-          #!/bin/bash
-          set -euo pipefail
-          cat "$iso".part* > "$iso"
-          sha256sum -c "$iso".sha256
-          EOF
-          chmod +x merge.sh
+          # GitHub Releases limits a single asset to 2 GiB. Store the ISO in a
+          # multi-volume zip: archive.zip + archive.z01, archive.z02, ...
+          # -0 avoids wasting CPU compressing an already-compressed ISO.
+          rm -f "$iso".zip "$iso".z[0-9][0-9]
+          zip -0 -s 1800m "$iso.zip" "$iso"
+          sha256sum "$iso".zip "$iso".z[0-9][0-9] | tee zip-parts.sha256sum
 
           cat > release-notes.md <<EOF
           # omarchy-zfs ISO build ${{ github.run_id }}
 
           Automatically built from ref ${{ inputs.ref }} with upstream ${{ inputs.upstream_ref }}.
 
-          GitHub Releases limits a single asset to 2 GiB, so the ISO is split into parts.
+          GitHub Releases limits a single asset to 2 GiB, so the ISO is packaged as a multi-volume zip.
 
-          ## Download and merge
+          ## Download and extract
 
-          Download every .partXX file plus merge.sh, *.sha256 and parts.sha256sum into one directory, then run:
+          Download every file named `$iso.zip`, `$iso.z01`, `$iso.z02`, ... into the same directory, then run:
 
           ```bash
-          ./merge.sh
+          unzip "$iso.zip"
+          sha256sum -c "$iso.sha256"
           ```
 
-          The script reassembles the ISO and verifies its SHA256.
+          The zip contains the original ISO. No manual merge script is needed.
           EOF
 
-      - name: Create GitHub Release with ISO parts
+      - name: Create GitHub Release with zip volumes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -198,7 +193,7 @@ jobs:
             --title "omarchy-zfs ISO build ${{ github.run_id }}" \
             --notes-file release-notes.md \
             "${pre[@]}" \
-            *.part* *.sha256 parts.sha256sum merge.sh release-notes.md
+            *.zip *.z[0-9][0-9] *.sha256 zip-parts.sha256sum release-notes.md
 
       - name: Upload full ISO as Actions artifact
         if: ${{ inputs.upload_artifact }}
