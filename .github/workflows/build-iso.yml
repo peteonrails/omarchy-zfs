@@ -280,8 +280,7 @@ jobs:
             --title "omarchy-zfs ISO build ${{ github.run_id }}" \
             --notes-file release-notes.md \
             "${pre[@]}" \
-            *.zip *.z[0-9][0-9] *.sha256 zip-parts.sha256sum \
-            build-issues.log zip-test.log README.zh-CN.md release-notes.md
+            *.zip *.z[0-9][0-9] *.sha256
 
       - name: Upload full ISO as Actions artifact
         if: ${{ inputs.upload_artifact }}
