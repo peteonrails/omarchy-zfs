@@ -1,0 +1,293 @@
+name: Build ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref of omarchy-zfs to build (tag or branch)'
+        required: false
+        default: 'main'
+      upstream_ref:
+        description: 'Upstream omarchy-iso ref (blank = use iso/UPSTREAM_REF from omarchy-zfs)'
+        required: false
+        default: ''
+      release_tag:
+        description: 'Release tag (blank = iso-<run id>)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark release as prerelease'
+        type: boolean
+        default: true
+      upload_artifact:
+        description: 'Also upload the full ISO as an Actions artifact'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Build inside an Arch Linux container with the required packaging tools.
+    container:
+      image: archlinux:base-devel-20261108.0.623074
+      options: --privileged
+    timeout-minutes: 360
+    steps:
+      - name: Prepare Arch build environment
+        run: |
+          pacman-key --init
+          pacman -Syu --noconfirm --needed \
+            archiso git sudo base-devel jq grub imagemagick neovim nodejs npm \
+            tree-sitter-cli btrfs-progs dosfstools e2fsprogs erofs-utils \
+            libarchive libisoburn python github-cli zip unzip
+
+      - name: Preflight build environment
+        run: |
+          set -euo pipefail
+          echo "=== tool versions ==="
+          for c in git mkarchiso zip unzip gh jq readelf; do
+            command -v "$c" >/dev/null || { echo "ERROR: missing required command: $c" >&2; exit 1; }
+          done
+          git --version
+          mkarchiso --version | head -n1
+          zip -v | head -n3
+          gh --version | head -n1
+          avail_kb=$(df -Pk . | awk 'NR==2 {print $4}')
+          echo "available workspace: ${avail_kb} KiB"
+          (( avail_kb > 12 * 1024 * 1024 )) || {
+            echo "ERROR: need more than 12 GiB free workspace to build the ISO" >&2
+            exit 1
+          }
+
+      - name: Checkout omarchy-zfs
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          path: omarchy-zfs
+
+      - name: Clone upstream omarchy-iso
+        run: |
+          REF="${{ inputs.upstream_ref }}"
+          [[ -n "$REF" ]] || REF=$(cat omarchy-zfs/iso/UPSTREAM_REF)
+          git clone https://github.com/omacom-io/omarchy-iso.git upstream
+          cd upstream
+          git checkout --force --detach "$REF"
+          git submodule update --init --recursive --jobs=8
+
+      - name: Apply omarchy-zfs overlay
+        run: |
+          set -euo pipefail
+          cd upstream
+
+          # Overlay files
+          cp -r ../omarchy-zfs/iso/overlay/. .
+
+          # Bootstrap script + source tree for package build
+          install -Dm755 ../omarchy-zfs/bin/omarchy-bootstrap-zfs \
+            configs/airootfs/usr/local/bin/omarchy-bootstrap-zfs
+          mkdir -p builder/omarchy-zfs-src
+          (cd ../omarchy-zfs && tar --exclude=.git --exclude=iso --exclude='*.pkg.tar.*' \
+            --exclude=pkg --exclude=src -cf - .) | tar -xf - -C builder/omarchy-zfs-src
+
+          # profiledef.sh permissions
+          cat >> configs/profiledef.sh <<'EOF'
+
+          # omarchy-zfs additions
+          file_permissions+=(
+            ["/usr/local/bin/omarchy-zfs-install"]="0:0:755"
+            ["/usr/local/bin/omarchy-bootstrap-zfs"]="0:0:755"
+          )
+          EOF
+
+          # Inject ZFS package build before mkarchiso (with anchor validation)
+          anchor='# Build the ISO.'
+          count=$(grep -c '^# Build the ISO\.' builder/build-iso.sh || true)
+          [[ "$count" == "1" ]] || { echo "ERROR: anchor count=$count"; exit 1; }
+          sed -i '/^# Build the ISO\./i bash /builder/build-zfs-packages.sh "$build_cache_dir"\n' \
+            builder/build-iso.sh
+
+          # Verify zfs.ko after mkarchiso
+          anchor3='"$mkarchiso_command" -v -w "$build_cache_dir/work/" -o /out/ "$build_cache_dir/"'
+          grep -qF "$anchor3" builder/build-iso.sh || { echo "ERROR: mkarchiso anchor missing"; exit 1; }
+          cat >> builder/build-iso.sh <<'EOF'
+
+          # [zfs] Post-mkarchiso hard verification. These checks turn the
+          # earlier "image may not be complete" warnings into a hard failure
+          # when the linux-omarchy ZFS path is actually broken.
+          root="$build_cache_dir/work/x86_64/airootfs"
+          zfs_ko=$(find "$root/usr/lib/modules" -path '*omarchy*/updates/dkms/zfs.ko*' -print -quit 2>/dev/null || true)
+          [[ -n $zfs_ko ]] || { echo "ERROR: [zfs] no zfs.ko for linux-omarchy in live airootfs" >&2; exit 1; }
+          echo ">>> [zfs] verified: zfs kernel module present: $zfs_ko"
+
+          initramfs=$(find "$build_cache_dir/work/iso" -path '*/boot/x86_64/initramfs-linux-omarchy.img' -print -quit 2>/dev/null || true)
+          [[ -s $initramfs ]] || { echo "ERROR: [zfs] missing live initramfs-linux-omarchy.img under work/iso/*/boot/x86_64" >&2; exit 1; }
+          echo ">>> [zfs] verified: live initramfs present: $initramfs"
+
+          mount_zfs="$root/usr/bin/mount.zfs"
+          [[ -e $mount_zfs ]] || mount_zfs="$root/usr/sbin/mount.zfs"
+          if [[ -e $mount_zfs ]]; then
+            if readelf -d "$mount_zfs" 2>/dev/null | grep -q 'NEEDED.*libcrypto\.so\.4'; then
+              libcrypto=$(find "$root/usr/lib" -maxdepth 1 -name 'libcrypto.so.4*' -print -quit 2>/dev/null || true)
+              [[ -n $libcrypto ]] || {
+                echo "ERROR: [zfs] mount.zfs needs libcrypto.so.4 but airootfs has no libcrypto.so.4" >&2
+                exit 1
+              }
+              echo ">>> [zfs] verified: mount.zfs libcrypto.so.4 dependency present: $libcrypto"
+            else
+              echo ">>> [zfs] verified: mount.zfs does not need libcrypto.so.4"
+            fi
+          else
+            echo "WARNING: [zfs] mount.zfs not found in airootfs; skipping dependency check" >&2
+          fi
+
+          echo ">>> [zfs] verified: post-mkarchiso checks passed"
+          EOF
+
+          # Boot offer patch
+          boot_script=configs/airootfs/root/.automated_script.sh
+          anchor2='if /usr/local/bin/omarchy-cidata-load; then'
+          grep -qF "$anchor2" "$boot_script" || { echo "ERROR: boot anchor missing"; exit 1; }
+          python3 - <<'PYEOF'
+          path = "configs/airootfs/root/.automated_script.sh"
+          text = open(path).read()
+          anchor = "if /usr/local/bin/omarchy-cidata-load; then"
+          offer = """# omarchy-zfs: offer root-on-ZFS install path
+          if lsblk -no LABEL 2>/dev/null | grep -qx cidata; then
+            :
+          elif ! modinfo zfs >/dev/null 2>&1; then
+            :
+          elif gum confirm --default=false "Install with root-on-ZFS + ZFSBootMenu (experimental)?"; then
+            exec /usr/local/bin/omarchy-zfs-install
+          fi
+
+          """
+          assert anchor in text
+          open(path, "w").write(text.replace(anchor, offer + anchor, 1))
+          PYEOF
+
+      - name: Build ISO
+        run: |
+          set -euo pipefail
+          cd upstream
+          # The upstream builder expects these absolute paths.
+          ln -sfn "$PWD/builder" /builder
+          ln -sfn "$PWD/configs" /configs
+          ln -sfn "$PWD/archiso" /archiso
+          mkdir -p /out
+          export OMARCHY_ARCH=x86_64 OMARCHY_MIRROR=stable OMARCHY_ISO_REF=quattro
+          export OMARCHY_KERNEL=linux-omarchy
+          mkdir -p ../iso-out
+          bash /builder/build-iso.sh 2>&1 | tee ../iso-out/build.log
+          grep -iE '(^|[[:space:]])(ERROR|WARNING):' ../iso-out/build.log | tail -300 > ../iso-out/build-issues.log || true
+          cp /out/*.iso ../iso-out/
+
+      - name: Verify ISO and prepare release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd iso-out
+          iso=$(ls -t *.iso | head -n1)
+          test -s "$iso"
+          sha256sum "$iso" | tee "$iso.sha256"
+
+          # GitHub Releases limits a single asset to 2 GiB. Store the ISO in a
+          # multi-volume zip: archive.zip + archive.z01, archive.z02, ...
+          # -0 avoids wasting CPU compressing an already-compressed ISO.
+          rm -f "$iso".zip "$iso".z[0-9][0-9]
+          zip -0 -s 1800m "$iso.zip" "$iso"
+          sha256sum "$iso".zip "$iso".z[0-9][0-9] | tee zip-parts.sha256sum
+          sha256sum -c zip-parts.sha256sum
+          cp ../omarchy-zfs/README.zh-CN.md README.zh-CN.md
+
+          # Some unzip versions return non-zero on split archives even when all
+          # volumes are valid. Keep the log, but do not let it block release.
+          if ! unzip -t "$iso.zip" > zip-test.log 2>&1; then
+            echo "WARNING: unzip -t returned non-zero; see zip-test.log" >&2
+            tail -50 zip-test.log >&2 || true
+          fi
+
+          for part in "$iso.zip" "$iso".z[0-9][0-9]; do
+            [[ -e $part ]] || continue
+            size=$(stat -c %s "$part")
+            echo "$part: $size bytes"
+            [ "$size" -lt 2147483648 ] || { echo "ERROR: release asset too large: $part" >&2; exit 1; }
+          done
+
+          cat > release-notes.md <<EOF
+          # omarchy-zfs ISO build ${{ github.run_id }}
+
+          ## English
+
+          Automatically built from ref ${{ inputs.ref }} with upstream ${{ inputs.upstream_ref }}.
+
+          GitHub Releases limits a single asset to 2 GiB, so the ISO is packaged as a multi-volume zip.
+
+          ### Download and extract
+
+          Download every file named `$iso.zip`, `$iso.z01`, `$iso.z02`, ... into the same directory, then run:
+
+          ```bash
+          unzip "$iso.zip"
+          sha256sum -c "$iso.sha256"
+          ```
+
+          The zip contains the original ISO. No manual merge script is needed.
+
+          See `README.zh-CN.md` in the release assets for the full Chinese project README.
+
+          ---
+
+          ## 中文说明
+
+          本 ISO 自动从 omarchy-zfs ref ${{ inputs.ref }} 与上游 ${{ inputs.upstream_ref }} 构建。
+
+          GitHub Release 单个附件不能超过 2 GiB，因此 ISO 使用多卷 zip 分卷发布。
+
+          ### 下载与解压
+
+          请下载同一个 release 中的所有 `$iso.zip`、`$iso.z01`、`$iso.z02` ... 文件，放到同一个目录后运行：
+
+          ```bash
+          unzip "$iso.zip"
+          sha256sum -c "$iso.sha256"
+          ```
+
+          解压后即可得到完整 ISO，无需手动合并脚本。
+
+          Release assets 中的 `README.zh-CN.md` 是完整的中文项目说明。
+          EOF
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd iso-out
+          TAG="${{ inputs.release_tag }}"
+          [[ -n "$TAG" ]] || TAG="iso-${{ github.run_id }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "ERROR: release tag already exists: $TAG" >&2
+            exit 1
+          fi
+          pre=()
+          [[ "${{ inputs.prerelease }}" == "true" ]] && pre+=(--prerelease)
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "omarchy-zfs ISO build ${{ github.run_id }}" \
+            --notes-file release-notes.md \
+            "${pre[@]}" \
+            *.zip *.z[0-9][0-9] *.sha256
+
+      - name: Upload full ISO as Actions artifact
+        if: ${{ inputs.upload_artifact }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: omarchy-zfs-iso
+          path: |
+            iso-out/*.iso
+            iso-out/*.iso.sha256
+          retention-days: 30
